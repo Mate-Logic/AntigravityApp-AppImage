@@ -1,0 +1,126 @@
+name: Publish Antigravity AppImages
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Republish the latest release even when the official AppImages are unchanged'
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: "10 */6 * * *"
+  push:
+    branches:
+      - "main"
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Mirror official Antigravity AppImages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      # Re-enabling the workflow keeps GitHub from disabling the schedule
+      # after 60 days without repository activity.
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve and download official AppImages
+        id: source
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/resolve-release.py
+      - name: Stop when the official AppImages are unchanged
+        if: steps.source.outputs.changed != 'true' && inputs.force != true
+        run: echo "The official AppImages are unchanged; no release will be published."
+      - name: Install zsync
+        if: steps.source.outputs.changed == 'true' || inputs.force == true
+        run: sudo apt-get update && sudo apt-get install -y zsync
+      - name: Embed update information and create zsync files
+        if: steps.source.outputs.changed == 'true' || inputs.force == true
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+        run: |
+          mkdir -p dist
+          for arch in x86_64 aarch64; do
+            name="Antigravity-$arch.AppImage"
+            cp "source/$name" "dist/$name"
+            python3 scripts/embed-update-info.py "dist/$name" \
+              "gh-releases-zsync|$OWNER|$REPO|latest|Antigravity-$arch.AppImage.zsync"
+            chmod +x "dist/$name"
+            (cd dist && zsyncmake -u "$name" -o "$name.zsync" "$name")
+          done
+          ./dist/Antigravity-x86_64.AppImage --appimage-updateinformation
+          cp source/SOURCE-SHA256 dist/SOURCE-SHA256
+      - name: Create checksum manifests
+        if: steps.source.outputs.changed == 'true' || inputs.force == true
+        run: |
+          cd dist
+          sha256sum *.AppImage* > SHA256SUMS
+          md5sum *.AppImage* > MD5SUMS
+          sha512sum *.AppImage* > SHA512SUMS
+      - name: Upload workflow artifact
+        if: steps.source.outputs.changed == 'true' || inputs.force == true
+        uses: actions/upload-artifact@v7
+        with:
+          name: Antigravity-AppImage
+          path: 'dist'
+      - name: Prepare release notes
+        if: steps.source.outputs.changed == 'true' || inputs.force == true
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+          BUILD_URL: ${{ steps.source.outputs.build_url }}
+          VENDOR_VERIFIED: ${{ steps.source.outputs.vendor_verified }}
+          SHA256_X64: ${{ steps.source.outputs.sha256_x86_64 }}
+          SHA256_ARM: ${{ steps.source.outputs.sha256_aarch64 }}
+        run: |
+          {
+            echo "## Antigravity $VERSION"
+            echo
+            echo "Google's official Antigravity AppImages for Linux x86_64 and aarch64, downloaded from \`$BUILD_URL\`."
+            echo "Nothing is rebuilt: only the AppImage update information was written into the reserved \`.upd_info\` section so AppImage updaters (Gear Lever, AppImageUpdate) can use the \`.zsync\` files. The application payload is byte-for-byte Google's."
+            echo
+            if [ "$VENDOR_VERIFIED" = "true" ]; then
+              echo "The x86_64 download matched the SHA-512 published in Google's auto-update manifest."
+            else
+              echo "This build is newer than Google's auto-update manifest, so no vendor checksum was available yet."
+            fi
+            echo
+            echo "| Official source | SHA-256 |"
+            echo "| --- | --- |"
+            printf '| `linux-x64/Antigravity.AppImage` | `%s` |\n' "$SHA256_X64"
+            printf '| `linux-arm/Antigravity.AppImage` | `%s` |\n' "$SHA256_ARM"
+            echo
+            echo "| Asset | SHA-256 | MD5 | SHA-512 |"
+            echo "| --- | --- | --- | --- |"
+            for asset in dist/*.AppImage; do
+              name=$(basename "$asset")
+              sha256=$(sha256sum "$asset" | cut -d ' ' -f 1)
+              md5=$(md5sum "$asset" | cut -d ' ' -f 1)
+              sha512=$(sha512sum "$asset" | cut -d ' ' -f 1)
+              printf '| `%s` | `%s` | `%s` | `%s` |\n' "$name" "$sha256" "$md5" "$sha512"
+            done
+          } > RELEASE_NOTES.md
+      - name: Publish release
+        if: steps.source.outputs.changed == 'true' || inputs.force == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          title="Antigravity $VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+            gh release edit "$tag" --title "$title" --notes-file RELEASE_NOTES.md --latest
+          else
+            gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "$title" --notes-file RELEASE_NOTES.md --latest
+          fi
+      - name: Keep the scheduled workflow enabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api --method PUT "repos/${{ github.repository }}/actions/workflows/release.yml/enable"

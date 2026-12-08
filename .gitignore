@@ -1,0 +1,5 @@
+source/
+dist/
+*.AppImage
+*.zsync
+__pycache__/
